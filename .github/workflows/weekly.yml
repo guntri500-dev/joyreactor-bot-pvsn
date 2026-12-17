@@ -28,15 +28,7 @@ jobs:
           sudo apt-get install -y ffmpeg
           pip install --upgrade pip
           pip install -r requirements.txt
-          pip install --upgrade yt-dlp
-
-      - name: Подготовка куков
-        env:
-          JR_COOKIES: ${{ secrets.JR_COOKIES }}
-        run: |
-          if [ -n "$JR_COOKIES" ]; then
-            printf '%s\n' "$JR_COOKIES" > cookies.txt
-          fi
+          pip install --upgrade "yt-dlp[default]"
 
       - name: Запуск парсера и отправка видео
         env:
@@ -45,11 +37,11 @@ jobs:
 
       - name: Очистка временных файлов
         if: always()
-        run: rm -f cookies.txt raw_*.mp4 final_*.mp4 *.log *.mbtree
+        run: rm -f raw_*.mp4 final_*.mp4 *.log *.mbtree
 
       - name: Сохранение истории posted_ids.json
         run: |
-          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add posted_ids.json
           git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список отправленных видео" && git push)
