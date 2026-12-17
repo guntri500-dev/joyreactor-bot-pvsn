@@ -8,6 +8,7 @@ from datetime import datetime
 import requests
 import yt_dlp
 from curl_cffi import requests as cffi_requests
+from deep_translator import GoogleTranslator
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
@@ -128,7 +129,7 @@ def clean_joyreactor_noise(raw_text):
     cleaned = re.sub(r"^(смотреть\s+)?со\s+звуком[:!.]*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^оригинал[:!.]*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    return cleaned if len(cleaned) >= 15 else ""
+    return cleaned if len(cleaned) >= 12 else ""
 
 
 def truncate_text(text, max_len):
@@ -136,6 +137,48 @@ def truncate_text(text, max_len):
     if len(s) <= max_len:
         return s
     return re.sub(r"\s+\S*$", "", s[:max_len]) + "..."
+
+
+def has_cyrillic(text):
+    return bool(re.search(r"[а-яА-ЯёЁ]", str(text or "")))
+
+
+def translate_to_russian(text):
+    clean = str(text or "").strip()
+    if not clean or has_cyrillic(clean):
+        return clean
+    try:
+        translated = GoogleTranslator(source="auto", target="ru").translate(clean)
+        return translated.strip() if translated else clean
+    except Exception as e:
+        print(f"Ошибка перевода: {e}", flush=True)
+        return clean
+
+
+def build_russian_summary(yt_title, ru_title, jr_desc, channel, tags):
+    if jr_desc:
+        return translate_to_russian(jr_desc)
+
+    clean_tags = [
+        t for t in (tags or [])
+        if t.lower() not in ("youtube", "видео", "видео со звуком", "и с субтитрами", "гифки")
+    ]
+    topic_str = ", ".join(clean_tags[:3]).lower()
+
+    if ru_title and ru_title != yt_title:
+        if channel and topic_str:
+            return f"Ролик с канала {channel} ({topic_str}): «{ru_title}»."
+        if channel:
+            return f"Видео с канала {channel}: «{ru_title}»."
+        return f"Подборка недели: «{ru_title}»."
+
+    if channel and topic_str:
+        return f"Популярное видео с канала {channel} по теме: {topic_str}."
+    if topic_str:
+        return f"Популярный ролик недели в категориях: {topic_str}."
+    if channel:
+        return f"Свежее популярное видео с канала {channel}."
+    return "Один из самых залайканных роликов недели на JoyReactor."
 
 
 def extract_youtube_video_id(attributes, raw_text):
@@ -287,10 +330,12 @@ def fetch_best_youtube_posts(session, history):
         item = {
             "id": post_id,
             "yt_id": yt_id,
+            "yt_url": get_yt_watch_url(yt_id),
             "jr_url": f"{base_url}/post/{post_id}",
             "rating": rating,
             "title": title,
             "desc": truncate_text(useful_desc, 180),
+            "tags": clean_tags,
         }
 
         if rating >= MIN_RATING:
@@ -302,6 +347,26 @@ def fetch_best_youtube_posts(session, history):
     fallback_candidates.sort(key=lambda x: x["rating"], reverse=True)
 
     return primary_candidates + fallback_candidates
+
+
+def download_youtube_thumbnail(yt_id, thumb_path):
+    if os.path.exists(thumb_path):
+        os.remove(thumb_path)
+
+    img_host = ".".join(["i", "ytimg", "com"])
+    base_thumb = "https:" + "/" + "/" + img_host + "/vi/" + yt_id
+
+    for variant in ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"):
+        try:
+            url = f"{base_thumb}/{variant}"
+            resp = requests.get(url, timeout=10)
+            if resp.status_code == 200 and len(resp.content) > 5000:
+                with open(thumb_path, "wb") as f:
+                    f.write(resp.content)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _try_download_mode(yt_id, output_path, use_cookies):
@@ -362,38 +427,70 @@ def download_youtube_video(yt_id, output_path):
     return False, 0.0
 
 
-def prepare_video_for_lolka(input_path, output_path, duration):
-    if os.path.exists(output_path):
-        os.remove(output_path)
-
-    raw_size_mb = os.path.getsize(input_path) / (1024 * 1024)
-    if raw_size_mb <= TARGET_SIZE_MB:
-        print(f"Исходник уже весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без раздувания.", flush=True)
-        os.rename(input_path, output_path)
+def attach_thumbnail_to_mp4(video_path, thumb_path, output_path):
+    if not thumb_path or not os.path.exists(thumb_path):
+        if video_path != output_path:
+            os.rename(video_path, output_path)
         return
 
-    print(f"Исходник весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
-    audio_bitrate = 64
-    target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
-    video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
-
-    scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
-
-    pass1 = [
-        "ffmpeg", "-y", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-        "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_path,
+        "-i", thumb_path,
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-map", "1:v:0",
+        "-c", "copy",
+        "-c:v:1", "mjpeg",
+        "-disposition:v:1", "attached_pic",
+        "-movflags", "+faststart",
+        output_path
     ]
-    pass2 = [
-        "ffmpeg", "-y", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-        "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
-        "-vf", scale_filter, "-pass", "2",
-        "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
-        "-movflags", "+faststart", output_path
-    ]
-    subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode != 0 or not os.path.exists(output_path):
+        print("Не удалось вшить обложку, оставляем видео без attached_pic.", flush=True)
+        if video_path != output_path:
+            os.rename(video_path, output_path)
+
+
+def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
+    for f in (output_path, f"temp_encoded_{os.path.basename(output_path)}"):
+        if os.path.exists(f):
+            os.remove(f)
+
+    temp_video = f"temp_encoded_{os.path.basename(output_path)}"
+    raw_size_mb = os.path.getsize(input_path) / (1024 * 1024)
+
+    if raw_size_mb <= TARGET_SIZE_MB:
+        print(f"Исходник уже весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без раздувания.", flush=True)
+        os.rename(input_path, temp_video)
+    else:
+        print(f"Исходник весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
+        audio_bitrate = 64
+        target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
+        video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
+
+        scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
+
+        pass1 = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
+            "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
+        ]
+        pass2 = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
+            "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
+            "-vf", scale_filter, "-pass", "2",
+            "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
+            "-movflags", "+faststart", temp_video
+        ]
+        subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    attach_thumbnail_to_mp4(temp_video, thumb_path, output_path)
+    if os.path.exists(temp_video):
+        os.remove(temp_video)
 
 
 def get_rank_badge(rank_index):
@@ -457,12 +554,14 @@ def main():
         post_id = item["id"]
         raw_file = f"raw_{post_id}.mp4"
         final_file = f"final_{post_id}.mp4"
+        thumb_file = f"thumb_{post_id}.jpg"
         badge = get_rank_badge(sent_count)
 
         try:
             print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.0f})...", flush=True)
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
-            display_title = yt_meta.get("title") or item["title"]
+            raw_title = yt_meta.get("title") or item["title"]
+            ru_title = translate_to_russian(raw_title)
             channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
             ok, duration = download_youtube_video(item["yt_id"], raw_file)
@@ -471,18 +570,28 @@ def main():
                 print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube не отдал видео).", flush=True)
                 continue
 
-            prepare_video_for_lolka(raw_file, final_file, duration)
+            has_thumb = download_youtube_thumbnail(item["yt_id"], thumb_file)
+            prepare_video_for_lolka(raw_file, final_file, duration, thumb_file if has_thumb else None)
             final_size = os.path.getsize(final_file) / (1024 * 1024)
 
             if final_size > 24.5:
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
                 continue
 
-            jr_link = f"[Пост]({item['jr_url']})"
-            caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
-            if item["desc"]:
-                caption_parts.append(item["desc"])
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
+            ru_desc = build_russian_summary(
+                yt_title=raw_title,
+                ru_title=ru_title,
+                jr_desc=item["desc"],
+                channel=yt_meta.get("channel", ""),
+                tags=item.get("tags", []),
+            )
+
+            jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
+            yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
+            caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
+            if ru_desc:
+                caption_parts.append(ru_desc)
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
@@ -495,7 +604,7 @@ def main():
         except Exception as e:
             print(f"Ошибка при обработке поста {post_id}: {e}", flush=True)
         finally:
-            for f in (raw_file, final_file, "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
+            for f in (raw_file, final_file, thumb_file, f"temp_encoded_{final_file}", "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
                 if os.path.exists(f):
                     os.remove(f)
 
