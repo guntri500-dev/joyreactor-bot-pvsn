@@ -3,12 +3,18 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 import requests
 import yt_dlp
 from curl_cffi import requests as cffi_requests
-from deep_translator import GoogleTranslator
+
+try:
+    from deep_translator import GoogleTranslator
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "deep-translator"])
+    from deep_translator import GoogleTranslator
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
