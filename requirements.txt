@@ -1,4 +1,5 @@
 yt-dlp
+bgutil-ytdlp-pot-provider
 requests
 beautifulsoup4
 curl_cffi
