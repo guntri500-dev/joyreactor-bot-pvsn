@@ -487,7 +487,6 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
-        # Заполняем кадр целиком (increase + crop), чтобы не было черных полос 4:3 на sddefault/hqdefault обложках
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
             f"crop={w}:{h},setsar=1[thumb];"
@@ -661,10 +660,11 @@ def main():
                 tags=item.get("tags", []),
             )
 
+            jr_link = "🔗 [Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
             caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f}")
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
