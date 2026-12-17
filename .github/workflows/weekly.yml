@@ -35,8 +35,7 @@ jobs:
           JR_COOKIES: ${{ secrets.JR_COOKIES }}
         run: |
           if [ -n "$JR_COOKIES" ]; then
-            printf '%s
-' "$JR_COOKIES" > cookies.txt
+            echo "$JR_COOKIES" > cookies.txt
           fi
 
       - name: Запуск парсера и отправка видео
