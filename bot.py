@@ -328,7 +328,7 @@ def download_youtube_video(yt_id, output_path):
 
         dl_opts = {
             **base_opts,
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
             "merge_output_format": "mp4",
             "outtmpl": output_path,
         }
