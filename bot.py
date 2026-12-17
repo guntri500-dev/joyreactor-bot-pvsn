@@ -59,16 +59,6 @@ def get_yt_watch_url(video_id):
     return "https:" + "/" + "/" + host + "/" + watch_query
 
 
-def translate_to_ru(text):
-    if not text:
-        return text
-    try:
-        return GoogleTranslator(source="auto", target="ru").translate(text)
-    except Exception as e:
-        print(f"Ошибка перевода: {e}", flush=True)
-        return text
-
-
 def decode_relay_id(relay_id):
     s = str(relay_id or "").strip()
     if s.isdigit():
@@ -122,12 +112,11 @@ def is_clean_post(tags, text):
 def clean_post_text(raw_text):
     text = str(raw_text or "")
     text = re.sub(r"&attribute_insert_\d+&", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"</p>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"</p>", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", " ", text)
     text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'")
-    text = re.sub(r"[ \t]{2,}", " ", text)
-    text = re.sub(r"\n{2,}", "\n", text).strip()
+    text = re.sub(r"\s{2,}", " ", text).strip()
     return text
 
 
@@ -139,7 +128,7 @@ def clean_joyreactor_noise(raw_text):
     cleaned = re.sub(r"^(смотреть\s+)?со\s+звуком[:!.]*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^оригинал[:!.]*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    return cleaned if len(cleaned) >= 15 else ""
+    return cleaned if len(cleaned) >= 12 else ""
 
 
 def truncate_text(text, max_len):
@@ -147,6 +136,21 @@ def truncate_text(text, max_len):
     if len(s) <= max_len:
         return s
     return re.sub(r"\s+\S*$", "", s[:max_len]) + "..."
+
+
+def translate_to_ru(text):
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    ru_chars = len(re.findall(r"[а-яА-ЯёЁ]", s))
+    en_chars = len(re.findall(r"[a-zA-Z]", s))
+    if ru_chars > en_chars:
+        return s
+    try:
+        translated = GoogleTranslator(source="auto", target="ru").translate(s)
+        return str(translated or s).strip()
+    except Exception:
+        return s
 
 
 def extract_youtube_video_id(attributes, raw_text):
@@ -293,7 +297,7 @@ def fetch_best_youtube_posts(session, history):
         seen_yt_ids.add(yt_id)
         useful_desc = clean_joyreactor_noise(clean_text)
         clean_tags = [t for t in raw_tags if t.lower() not in ("youtube", "видео", "видео со звуком", "и с субтитрами")]
-        title = header or truncate_text(useful_desc, 85) or ", ".join(clean_tags[:3]) or f"YouTube видео #{post_id}"
+        title = header or truncate_text(useful_desc, 80) or ", ".join(clean_tags[:3]) or f"Видео #{post_id}"
 
         item = {
             "id": post_id,
@@ -302,7 +306,7 @@ def fetch_best_youtube_posts(session, history):
             "jr_url": f"{base_url}/post/{post_id}",
             "rating": rating,
             "title": title,
-            "desc": truncate_text(useful_desc, 180),
+            "desc": truncate_text(useful_desc, 120),
         }
 
         if rating >= MIN_RATING:
@@ -475,8 +479,8 @@ def main():
             print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.0f})...", flush=True)
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
             raw_title = yt_meta.get("title") or item["title"]
-            display_title = translate_to_ru(raw_title)
-            channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
+            ru_title = truncate_text(translate_to_ru(raw_title), 90)
+            ru_desc = truncate_text(translate_to_ru(item["desc"]), 120) if item["desc"] else ""
 
             ok, duration = download_youtube_video(item["yt_id"], raw_file)
 
@@ -493,10 +497,11 @@ def main():
 
             jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
             yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
-            caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
-            if item["desc"]:
-                caption_parts.append(translate_to_ru(item["desc"]))
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
+
+            caption_parts = [f"{badge} — **{ru_title}**"]
+            if ru_desc and ru_desc.lower() not in ru_title.lower():
+                caption_parts.append(ru_desc)
+            caption_parts.append(f"⭐ +{item['rating']:.0f} | {jr_link} | {yt_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
