@@ -116,7 +116,7 @@ def clean_post_text(raw_text):
     return text
 
 
-def extract_direct_video_url(attributes, raw_text):
+def has_video_attribute(attributes, raw_text):
     for attr in (attributes or []):
         if not attr:
             continue
@@ -124,30 +124,21 @@ def extract_direct_video_url(attributes, raw_text):
 
         if typename == "PostAttributePicture":
             img = attr.get("image") or {}
-            raw_img_id = img.get("id")
             img_type = str(img.get("type", "")).upper()
             has_video = bool(img.get("hasVideo"))
-
-            if raw_img_id and (has_video or img_type in ("MP4", "WEBM", "GIF")):
-                num_id = decode_relay_id(raw_img_id)
-                if num_id.isdigit():
-                    return f"https://img10.joyreactor.cc/pics/post/mp4/{num_id}.mp4"
+            if has_video or img_type in ("MP4", "WEBM", "GIF"):
+                return True
 
         elif typename == "PostAttributeEmbed":
             val = str(attr.get("value") or "").strip()
             if any(ext in val.lower() for ext in (".mp4", ".webm")):
-                if val.startswith("//"):
-                    return "https:" + val
-                if val.startswith("http"):
-                    return val
+                return True
 
     pattern = r'(https?:)?//[^\s"\'<>]+\.(?:mp4|webm)'
-    m = re.search(pattern, str(raw_text or ""), re.IGNORECASE)
-    if m:
-        url = m.group(0)
-        return "https:" + url if url.startswith("//") else url
+    if re.search(pattern, str(raw_text or ""), re.IGNORECASE):
+        return True
 
-    return None
+    return False
 
 
 def fetch_best_videos_graphql(session, history):
@@ -248,8 +239,7 @@ def fetch_best_videos_graphql(session, history):
             except Exception:
                 pass
 
-        video_url = extract_direct_video_url(post.get("attributes"), post.get("text"))
-        if not video_url:
+        if not has_video_attribute(post.get("attributes"), post.get("text")):
             continue
 
         raw_tags = [
@@ -270,13 +260,36 @@ def fetch_best_videos_graphql(session, history):
         candidates.append({
             "id": post_id,
             "url": f"{base_url}/post/{post_id}",
-            "video_url": video_url,
             "rating": rating,
             "title": title,
         })
 
     candidates.sort(key=lambda x: x["rating"], reverse=True)
     return candidates
+
+
+def resolve_real_video_urls_from_post_page(session, post_url):
+    """Открывает HTML самого поста через curl_cffi и вытаскивает реальные ссылки на mp4/webm."""
+    found_urls = []
+    try:
+        r = session.get(post_url, timeout=30)
+        if r.status_code != 200:
+            print(f"Страница поста {post_url} вернула HTTP {r.status_code}")
+            return []
+
+        html = r.text
+        matches = re.findall(r'(?:https?:)?//[^\s"\'<>\\]+\.(?:mp4|webm)', html, re.IGNORECASE)
+        for raw_u in matches:
+            u = "https:" + raw_u if raw_u.startswith("//") else raw_u
+            if u not in found_urls:
+                found_urls.append(u)
+
+        # Предпочитаем сначала mp4, затем webm
+        found_urls.sort(key=lambda u: 0 if ".mp4" in u.lower() else 1)
+    except Exception as e:
+        print(f"Ошибка при загрузке страницы поста {post_url}: {e}")
+
+    return found_urls
 
 
 def get_duration(file_path):
@@ -291,14 +304,18 @@ def get_duration(file_path):
         return 0.0
 
 
-def download_video(session, video_url, output_path):
-    urls_to_try = [video_url]
-    if "/mp4/" in video_url and video_url.endswith(".mp4"):
-        urls_to_try.append(video_url.replace("/mp4/", "/webm/").replace(".mp4", ".webm"))
+def download_video_from_post(session, post_url, output_path):
+    video_urls = resolve_real_video_urls_from_post_page(session, post_url)
+    if not video_urls:
+        return False
 
-    for url in urls_to_try:
+    for v_url in video_urls:
         try:
-            r = session.get(url, timeout=120)
+            r = session.get(
+                v_url,
+                headers={"Referer": post_url},
+                timeout=120
+            )
             if r.status_code == 200 and len(r.content) > 15000:
                 with open(output_path, "wb") as f:
                     f.write(r.content)
@@ -306,21 +323,7 @@ def download_video(session, video_url, output_path):
         except Exception:
             pass
 
-    try:
-        ydl_opts = {
-            "outtmpl": output_path,
-            "quiet": True,
-            "no_warnings": True,
-            "http_headers": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                "Referer": get_base_url() + "/",
-            },
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([video_url])
-        return os.path.exists(output_path) and os.path.getsize(output_path) > 15000
-    except Exception:
-        return False
+    return False
 
 
 def compress_video_high_quality(input_path, output_path, duration):
@@ -381,9 +384,9 @@ def main():
         final_file = f"final_{post_id}.mp4"
 
         try:
-            print(f"[{sent_count + 1}/{TOP_COUNT}] Скачиваем пост {post_id} (рейтинг +{item['rating']:.1f})...")
-            if not download_video(session, item["video_url"], raw_file):
-                print(f"Пост {post_id} пропущен: не удалось скачать видеофайл (возможно, это статичная картинка).")
+            print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.1f})...")
+            if not download_video_from_post(session, item["url"], raw_file):
+                print(f"Пост {post_id} пропущен: не удалось извлечь/скачать видеофайл.")
                 continue
 
             duration = get_duration(raw_file)
