@@ -305,51 +305,60 @@ def fetch_best_youtube_posts(session, history):
     return primary_candidates + fallback_candidates
 
 
-def download_youtube_video(yt_id, output_path):
-    """Скачивает видео через ytsearch1 с куками и yt-dlp-ejs."""
-    base_opts = {
+def _try_download_mode(yt_id, output_path, use_cookies):
+    base_name = os.path.splitext(output_path)[0]
+    search_query = f"ytsearch1:{yt_id}"
+
+    info_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv", "mweb", "web"]
-            }
-        },
     }
+    if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
+        info_opts["cookiefile"] = COOKIES_FILE
+
+    with yt_dlp.YoutubeDL(info_opts) as ydl:
+        info = ydl.extract_info(search_query, download=False)
+        entries = info.get("entries") or [info]
+        entry = entries[0] if entries else {}
+        duration = float(entry.get("duration") or 0)
+
+        if duration <= 0 or duration > MAX_DURATION:
+            return False, duration
+
+    dl_opts = {
+        **info_opts,
+        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": f"{base_name}.%(ext)s",
+    }
+    with yt_dlp.YoutubeDL(dl_opts) as ydl:
+        ydl.download([search_query])
+
+    expected_mp4 = f"{base_name}.mp4"
+    if os.path.exists(expected_mp4) and os.path.getsize(expected_mp4) > 20000:
+        if expected_mp4 != output_path:
+            os.rename(expected_mp4, output_path)
+        return True, duration
+
+    return False, 0.0
+
+
+def download_youtube_video(yt_id, output_path):
+    modes = []
     if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
-        base_opts["cookiefile"] = COOKIES_FILE
+        modes.append(("с куками", True))
+    modes.append(("без куков", False))
 
-    search_query = f"ytsearch1:{yt_id}"
-
-    try:
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
-            info = ydl.extract_info(search_query, download=False)
-            entries = info.get("entries") or [info]
-            entry = entries[0] if entries else {}
-            duration = float(entry.get("duration") or 0)
-
-            if duration <= 0 or duration > MAX_DURATION:
+    for label, use_cookies in modes:
+        try:
+            ok, duration = _try_download_mode(yt_id, output_path, use_cookies)
+            if ok:
+                return True, duration
+            if duration > MAX_DURATION:
                 return False, duration
-
-        base_name = os.path.splitext(output_path)[0]
-        dl_opts = {
-            **base_opts,
-            "format": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-            "merge_output_format": "mp4",
-            "outtmpl": f"{base_name}.%(ext)s",
-        }
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            ydl.download([search_query])
-
-        expected_mp4 = f"{base_name}.mp4"
-        if os.path.exists(expected_mp4) and os.path.getsize(expected_mp4) > 20000:
-            if expected_mp4 != output_path:
-                os.rename(expected_mp4, output_path)
-            return True, duration
-
-    except Exception as e:
-        print(f"Ошибка при скачивании видео {yt_id}: {e}", flush=True)
+        except Exception as e:
+            print(f"Попытка ({label}) для {yt_id} не удалась: {e}", flush=True)
 
     return False, 0.0
 
@@ -445,10 +454,12 @@ def main():
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
                 continue
 
+            jr_link = "[Пост](" + item["jr_url"] + ")"
+            yt_link = "[YouTube](" + chr(60) + item["yt_url"] + chr(62) + ")"
             caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
             if item["desc"]:
                 caption_parts.append(item["desc"])
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | [Пост]({item['jr_url']}) | [YouTube](<{item['yt_url']}>)")
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку с видеоплеером ({final_size:.2f} МБ)!", flush=True)
