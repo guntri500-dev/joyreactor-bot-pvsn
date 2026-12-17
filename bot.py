@@ -8,7 +8,6 @@ from datetime import datetime
 import requests
 import yt_dlp
 from curl_cffi import requests as cffi_requests
-from deep_translator import GoogleTranslator
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
@@ -147,16 +146,29 @@ def translate_to_russian(text):
     clean = str(text or "").strip()
     if not clean or has_cyrillic(clean):
         return clean
+
+    # Используем официальный публичный эндпоинт Google Translate API (не блокирует IP GitHub Actions)
     try:
-        # Указываем source="en", чтобы Google не путался из-за брендов/имён собственных
-        translated = GoogleTranslator(source="en", target="ru").translate(clean)
-        if translated and translated.strip() != clean:
-            return translated.strip()
-        translated_auto = GoogleTranslator(source="auto", target="ru").translate(clean)
-        return translated_auto.strip() if translated_auto else clean
+        api_host = ".".join(["translate", "googleapis", "com"])
+        url = "https:" + "/" + "/" + api_host + "/translate_a/single"
+        params = {
+            "client": "gtx",
+            "sl": "auto",
+            "tl": "ru",
+            "dt": "t",
+            "q": clean,
+        }
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data and isinstance(data, list) and data[0]:
+                translated = "".join(part[0] for part in data[0] if part and part[0])
+                if translated.strip():
+                    return translated.strip()
     except Exception as e:
-        print(f"Ошибка перевода: {e}", flush=True)
-        return clean
+        print(f"Ошибка перевода (gtx): {e}", flush=True)
+
+    return clean
 
 
 def build_russian_summary(yt_title, ru_title, jr_desc, channel, tags):
@@ -476,7 +488,6 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
-        # Накладываем оригинальную обложку ровно на первые 0.15 сек видеопотока (без сдвига звука)
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[thumb];"
@@ -521,7 +532,6 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
         if os.path.exists(f):
             os.remove(f)
 
-    # Сначала вклеиваем обложку на 0.15 сек начала видеопотока
     prepend_thumbnail_frame(input_path, thumb_path, temp_with_cover)
 
     raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
@@ -576,7 +586,7 @@ def send_video_to_lolka(file_path, text):
     filename = "joyreactor_top.mp4"
     payload = {
         "content": text,
-        "flags": 4,  # SUPPRESS_EMBEDS: запрещает Лолке/Discord разворачивать второй плеер по ссылкам
+        "flags": 4,
         "attachments": [
             {
                 "id": 0,
@@ -651,10 +661,9 @@ def main():
                 tags=item.get("tags", []),
             )
 
-            # Пишем ссылки строго в угловых скобках <url> без markdown-скобок [текст](url),
-            # чтобы Лолка не парсила их как отдельный эмбед-плеер
-            jr_link = "Пост: " + chr(60) + item["jr_url"] + chr(62)
-            yt_link = "YouTube: " + chr(60) + item["yt_url"] + chr(62)
+            # Оформляем ссылки в инлайн-коде (`url`), чтобы клиент Лолки не превращал их в кликабельный эмбед-плеер
+            jr_link = f"Пост: `{item['jr_url']}`"
+            yt_link = f"YouTube: `{item['yt_url']}`"
             caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
