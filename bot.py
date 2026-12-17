@@ -11,9 +11,10 @@ from curl_cffi import requests as cffi_requests
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
+COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 23.0     # Целевой размер сжатия видео (под лимит 25 МБ)
-TOP_COUNT = 12            # Сколько постов отправлять за один раз
+TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 35           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (если хороших постов мало)
 MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
@@ -53,7 +54,8 @@ def get_api_url():
 
 def get_yt_watch_url(video_id):
     host = ".".join(["www", "youtube", "com"])
-    return f"https://{host}/watch?v={video_id}"
+    watch_query = "watch" + chr(63) + "v" + chr(61) + video_id
+    return "https:" + "/" + "/" + host + "/" + watch_query
 
 
 def decode_relay_id(relay_id):
@@ -162,11 +164,12 @@ def extract_youtube_video_id(attributes, raw_text):
 
 
 def fetch_youtube_metadata_fast(video_id):
-    """Быстро узнает название и канал ролика без запуска тяжелого скачивателя."""
+    """Быстро узнает название и канал ролика через oEmbed."""
     result = {"title": "", "channel": ""}
     host = ".".join(["www", "youtube", "com"])
+    watch_url = get_yt_watch_url(video_id)
     try:
-        oembed_url = f"https://{host}/oembed?url=https://{host}/watch?v={video_id}&format=json"
+        oembed_url = "https:" + "/" + "/" + host + "/oembed" + chr(63) + "url" + chr(61) + watch_url + "&format=json"
         res = requests.get(oembed_url, timeout=10)
         if res.status_code == 200:
             data = res.json()
@@ -288,7 +291,6 @@ def fetch_best_youtube_posts(session, history):
             "rating": rating,
             "title": title,
             "desc": truncate_text(useful_desc, 180),
-            "tags": clean_tags[:3]
         }
 
         if rating >= MIN_RATING:
@@ -302,23 +304,24 @@ def fetch_best_youtube_posts(session, history):
     return primary_candidates + fallback_candidates
 
 
-def download_youtube_video(yt_url, output_path):
-    """Скачивает видео через yt-dlp с автоматическим обходом защиты."""
+def download_youtube_video(yt_id, output_path):
+    """Скачивает видео через ytsearch1:{yt_id} с куками (как в рабочем шаблоне)."""
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["mweb", "web", "android_vr"],
-            }
-        },
     }
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
+        base_opts["cookiefile"] = COOKIES_FILE
+
+    search_query = f"ytsearch1:{yt_id}"
 
     try:
         with yt_dlp.YoutubeDL(base_opts) as ydl:
-            info = ydl.extract_info(yt_url, download=False)
-            duration = float(info.get("duration") or 0)
+            info = ydl.extract_info(search_query, download=False)
+            entries = info.get("entries") or [info]
+            entry = entries[0] if entries else {}
+            duration = float(entry.get("duration") or 0)
 
             if duration <= 0 or duration > MAX_DURATION:
                 return False, duration
@@ -330,12 +333,12 @@ def download_youtube_video(yt_url, output_path):
             "outtmpl": output_path,
         }
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            ydl.download([yt_url])
+            ydl.download([search_query])
 
         if os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
             return True, duration
     except Exception as e:
-        print(f"Не удалось скачать видео напрямую ({str(e)[:80]}...)")
+        print(f"Ошибка при скачивании видео {yt_id}: {str(e)[:120]}")
 
     return False, 0.0
 
@@ -346,6 +349,7 @@ def compress_video_high_quality(input_path, output_path, duration):
         os.rename(input_path, output_path)
         return
 
+    # Звук урезан до моно 32 кбит/с, чтобы отдать максимум качества картинке
     audio_bitrate = 32
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0)
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 120)
@@ -392,47 +396,14 @@ def send_video_to_lolka(file_path, text):
         resp.raise_for_status()
 
 
-def send_fallback_card_to_lolka(item, yt_meta, rank_index):
-    """Запасной вариант: отправляет красивую карточку с обложкой и ссылкой, если само видео скачать не вышло."""
-    if not WEBHOOK_URL:
-        raise ValueError("Секрет LOLKA_WEBHOOK_URL не задан!")
-
-    badge = get_rank_badge(rank_index)
-    title = yt_meta.get("title") or item["title"]
-    channel = yt_meta.get("channel")
-    thumb_host = ".".join(["i", "ytimg", "com"])
-
-    desc_lines = []
-    if channel:
-        desc_lines.append(f"📺 Канал: **{channel}**")
-    if item["desc"]:
-        desc_lines.append(item["desc"])
-    elif item["tags"]:
-        desc_lines.append(f"🏷️ Тема: {', '.join(item['tags'])}")
-
-    desc_lines.append("")
-    desc_lines.append(f"⭐ **Рейтинг:** +{item['rating']:.0f}  •  💬 [Обсудить на JoyReactor]({item['jr_url']})")
-    desc_lines.append(f"▶️ {item['yt_url']}")
-
-    embed = {
-        "title": f"{badge} — {truncate_text(title, 90)}",
-        "url": item["yt_url"],
-        "description": "\n".join(desc_lines),
-        "color": 16744192 if rank_index < 10 else 5793266,
-        "image": {"url": f"https://{thumb_host}/vi/{item['yt_id']}/hqdefault.jpg"}
-    }
-
-    payload = {
-        "username": "JoyReactor YouTube Топ",
-        "embeds": [embed]
-    }
-    resp = requests.post(WEBHOOK_URL, json=payload, timeout=30)
-    resp.raise_for_status()
-
-
 def main():
     session = build_session()
     history = load_history()
+
+    if os.path.exists(COOKIES_FILE):
+        print(f"Файл cookies.txt найден (размер: {os.path.getsize(COOKIES_FILE)} байт).")
+    else:
+        print("ВНИМАНИЕ: файл cookies.txt не найден! YouTube может заблокировать скачивание.")
 
     print("Ищем Топ-12 лучших YouTube-видео за неделю на JoyReactor...")
     candidates = fetch_best_youtube_posts(session, history)
@@ -454,41 +425,41 @@ def main():
             display_title = yt_meta.get("title") or item["title"]
             channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
-            ok, duration = download_youtube_video(item["yt_url"], raw_file)
+            ok, duration = download_youtube_video(item["yt_id"], raw_file)
 
-            if ok:
-                print(f"Сжимаем видео ({duration:.0f} сек)...")
-                compress_video_high_quality(raw_file, final_file, duration)
-                final_size = os.path.getsize(final_file) / (1024 * 1024)
+            if not ok:
+                print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube не отдал видео).")
+                continue
 
-                if final_size <= 24.5:
-                    caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
-                    if item["desc"]:
-                        caption_parts.append(item["desc"])
-                    caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | [Пост]({item['jr_url']}) | {item['yt_url']}")
+            print(f"Сжимаем видео ({duration:.0f} сек) в 2 прохода...")
+            compress_video_high_quality(raw_file, final_file, duration)
+            final_size = os.path.getsize(final_file) / (1024 * 1024)
 
-                    send_video_to_lolka(final_file, "\n".join(caption_parts))
-                    print(f"Пост {post_id} отправлен с видео ({final_size:.2f} МБ)!")
-                else:
-                    print(f"Видео слишком тяжелое ({final_size:.2f} МБ), отправляем карточку с обложкой...")
-                    send_fallback_card_to_lolka(item, yt_meta, sent_count)
-            else:
-                print(f"Видео недоступно для скачивания (или длиннее 10 мин), отправляем красивую карточку с обложкой...")
-                send_fallback_card_to_lolka(item, yt_meta, sent_count)
+            if final_size > 24.5:
+                print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.")
+                continue
+
+            caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
+            if item["desc"]:
+                caption_parts.append(item["desc"])
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | [Пост]({item['jr_url']}) | {item['yt_url']}")
+
+            send_video_to_lolka(final_file, "\n".join(caption_parts))
+            print(f"Пост {post_id} успешно отправлен в Лолку с видеоплеерoм ({final_size:.2f} МБ)!")
 
             history.append(post_id)
             save_history(history)
             sent_count += 1
-            time.sleep(4)
+            time.sleep(5)
 
         except Exception as e:
-            print(f"Ошибка с постом {post_id}: {e}")
+            print(f"Ошибка при обработке поста {post_id}: {e}")
         finally:
             for f in (raw_file, final_file, "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
                 if os.path.exists(f):
                     os.remove(f)
 
-    print(f"Готово! Отправлено постов за запуск: {sent_count}")
+    print(f"Готово! Всего отправлено видео за запуск: {sent_count}")
 
 
 if __name__ == "__main__":
