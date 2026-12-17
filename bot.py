@@ -13,7 +13,7 @@ from curl_cffi import requests as cffi_requests
 HISTORY_FILE = "posted_ids.json"
 COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
-TARGET_SIZE_MB = 23.0     # Целевой размер сжатия видео (под лимит 25 МБ)
+TARGET_SIZE_MB = 20.0     # Целевой размер видео (безопасный запас под лимит 25 МБ)
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 35           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (если хороших постов мало)
@@ -363,24 +363,34 @@ def download_youtube_video(yt_id, output_path):
     return False, 0.0
 
 
-def compress_video_high_quality(input_path, output_path, duration):
-    audio_bitrate = 32
-    target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0)
-    video_bitrate = max(int(target_total_bitrate - audio_bitrate), 120)
+def prepare_video_for_lolka(input_path, output_path, duration):
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    raw_size_mb = os.path.getsize(input_path) / (1024 * 1024)
+    if raw_size_mb <= TARGET_SIZE_MB:
+        print(f"Исходник уже весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без раздувания.", flush=True)
+        os.rename(input_path, output_path)
+        return
+
+    print(f"Исходник весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
+    audio_bitrate = 64
+    target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
+    video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
 
     scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
 
     pass1 = [
         "ffmpeg", "-y", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "slow", "-b:v", f"{video_bitrate}k",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
         "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
     ]
     pass2 = [
         "ffmpeg", "-y", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "slow", "-b:v", f"{video_bitrate}k",
-        "-maxrate", f"{int(video_bitrate * 1.3)}k", "-bufsize", f"{video_bitrate * 2}k",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
+        "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
         "-vf", scale_filter, "-pass", "2",
-        "-c:a", "aac", "-ac", "1", "-b:a", f"{audio_bitrate}k",
+        "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
         "-movflags", "+faststart", output_path
     ]
     subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -403,11 +413,27 @@ def send_video_to_lolka(file_path, text):
     if not WEBHOOK_URL:
         raise ValueError("Секрет LOLKA_WEBHOOK_URL не задан!")
 
+    filename = "joyreactor_top.mp4"
+    payload = {
+        "content": text,
+        "attachments": [
+            {
+                "id": 0,
+                "filename": filename
+            }
+        ]
+    }
     with open(file_path, "rb") as f:
-        files = {"file": ("video.mp4", f, "video/mp4")}
-        payload = {"content": text}
-        resp = requests.post(WEBHOOK_URL, data=payload, files=files, timeout=180)
-        resp.raise_for_status()
+        files = {
+            "files[0]": (filename, f, "video/mp4")
+        }
+        resp = requests.post(
+            WEBHOOK_URL,
+            data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+            files=files,
+            timeout=180
+        )
+    resp.raise_for_status()
 
 
 def main():
@@ -446,23 +472,22 @@ def main():
                 print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube не отдал видео).", flush=True)
                 continue
 
-            print(f"Сжимаем видео ({duration:.0f} сек) в 2 прохода...", flush=True)
-            compress_video_high_quality(raw_file, final_file, duration)
+            prepare_video_for_lolka(raw_file, final_file, duration)
             final_size = os.path.getsize(final_file) / (1024 * 1024)
 
             if final_size > 24.5:
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
                 continue
 
-            jr_link = "[Пост](" + item["jr_url"] + ")"
-            yt_link = "[YouTube](" + chr(60) + item["yt_url"] + chr(62) + ")"
+            jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
+            yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
             caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
             if item["desc"]:
                 caption_parts.append(item["desc"])
             caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
-            print(f"Пост {post_id} успешно отправлен в Лолку с видеоплеером ({final_size:.2f} МБ)!", flush=True)
+            print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
 
             history.append(post_id)
             save_history(history)
