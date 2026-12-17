@@ -147,7 +147,6 @@ def translate_to_russian(text):
     if not clean or has_cyrillic(clean):
         return clean
 
-    # Используем официальный публичный эндпоинт Google Translate API (не блокирует IP GitHub Actions)
     try:
         api_host = ".".join(["translate", "googleapis", "com"])
         url = "https:" + "/" + "/" + api_host + "/translate_a/single"
@@ -488,9 +487,10 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
+        # Заполняем кадр целиком (increase + crop), чтобы не было черных полос 4:3 на sddefault/hqdefault обложках
         vf_filter = (
-            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[thumb];"
+            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},setsar=1[thumb];"
             f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)'[outv]"
         )
 
@@ -517,7 +517,7 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
 
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            print("Оригинальная обложка успешно вклеена на первый кадр видеопотока!", flush=True)
+            print("Оригинальная обложка успешно вклеена на весь кадр в начале видео!", flush=True)
             return
     except Exception as e:
         print(f"Ошибка при вклейке обложки на первый кадр: {e}", flush=True)
@@ -661,13 +661,10 @@ def main():
                 tags=item.get("tags", []),
             )
 
-            # Оформляем ссылки в инлайн-коде (`url`), чтобы клиент Лолки не превращал их в кликабельный эмбед-плеер
-            jr_link = f"Пост: `{item['jr_url']}`"
-            yt_link = f"YouTube: `{item['yt_url']}`"
             caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
