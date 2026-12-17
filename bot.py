@@ -33,7 +33,7 @@ BANNED_KEYWORDS = [
     "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно"
 ]
 
-# Разделы JoyReactor с YouTube-роликами (точно как в вашем скрипте)
+# Разделы JoyReactor с YouTube-роликами
 YOUTUBE_SEARCH_TAGS = [
     "youtube",
     "видео",
@@ -274,36 +274,106 @@ def fetch_best_youtube_posts(session, history):
     return candidates
 
 
+def download_via_cobalt_fallback(yt_url, output_path):
+    """Резервное скачивание через открытые API-шлюзы Cobalt, если YouTube заблокировал IP GitHub."""
+    cobalt_instances = [
+        "https://api.cobalt.tools/",
+        "https://cobalt-api.kwiatekmiki.com/",
+        "https://cobalt-backend.canine.tools/",
+    ]
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    payload = {
+        "url": yt_url,
+        "videoQuality": "720",
+        "filenameStyle": "basic",
+    }
+
+    for api_endpoint in cobalt_instances:
+        try:
+            r = requests.post(api_endpoint, json=payload, headers=headers, timeout=25)
+            if r.status_code == 200:
+                data = r.json()
+                dl_url = data.get("url")
+                if dl_url:
+                    vid_res = requests.get(dl_url, stream=True, timeout=180)
+                    if vid_res.status_code == 200:
+                        with open(output_path, "wb") as f:
+                            for chunk in vid_res.iter_content(chunk_size=65536):
+                                if chunk:
+                                    f.write(chunk)
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+                            return True
+        except Exception:
+            continue
+    return False
+
+
+def get_duration(file_path):
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", file_path
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        return float(res.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
 def download_youtube_video(yt_url, output_path):
-    """Проверяет длительность (до 10 минут) и скачивает ролик с YouTube."""
+    """Скачивает видео через yt-dlp (мобильные/TV клиенты в обход бот-проверки) + резервный Cobalt."""
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_vr", "tv_embedded", "ios", "mweb"],
+                "player_skip": ["webpage", "configs"],
+            }
+        },
     }
     if os.path.exists(COOKIES_FILE):
         base_opts["cookiefile"] = COOKIES_FILE
 
-    # 1. Сначала узнаем длительность и реальное название ролика без скачивания
-    with yt_dlp.YoutubeDL(base_opts) as ydl:
-        info = ydl.extract_info(yt_url, download=False)
-        duration = float(info.get("duration") or 0)
-        yt_title = str(info.get("title") or "").strip()
+    yt_title = ""
+    # 1. Пробуем yt-dlp с мобильными и TV клиентами (они не требуют PoToken / авторизации на большинстве видео)
+    try:
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(yt_url, download=False)
+            duration = float(info.get("duration") or 0)
+            yt_title = str(info.get("title") or "").strip()
 
-        if duration <= 0 or duration > MAX_DURATION:
-            return False, duration, yt_title
+            if duration <= 0 or duration > MAX_DURATION:
+                return False, duration, yt_title
 
-    # 2. Скачиваем видео в оптимальном качестве (до 720p, чтобы быстрее качалось и сжималось)
-    dl_opts = {
-        **base_opts,
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": output_path,
-    }
-    with yt_dlp.YoutubeDL(dl_opts) as ydl:
-        ydl.download([yt_url])
+        dl_opts = {
+            **base_opts,
+            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "merge_output_format": "mp4",
+            "outtmpl": output_path,
+        }
+        with yt_dlp.YoutubeDL(dl_opts) as ydl:
+            ydl.download([yt_url])
 
-    return os.path.exists(output_path), duration, yt_title
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+            return True, duration, yt_title
+    except Exception as e:
+        print(f"yt-dlp не смог напрямую ({str(e)[:90]}...), пробуем резервный шлюз...")
+
+    # 2. Резервный вариант через Cobalt API
+    if download_via_cobalt_fallback(yt_url, output_path):
+        duration = get_duration(output_path)
+        if 0 < duration <= MAX_DURATION:
+            return True, duration, yt_title
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+    return False, 0.0, yt_title
 
 
 def compress_video_high_quality(input_path, output_path, duration):
@@ -369,7 +439,7 @@ def main():
             ok, duration, yt_title = download_youtube_video(item["yt_url"], raw_file)
 
             if not ok:
-                print(f"Пост {post_id} пропущен (длительность {duration:.0f} сек > {MAX_DURATION} сек или видео недоступно).")
+                print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube заблокировал скачивание).")
                 continue
 
             print(f"Сжимаем ролик ({duration:.0f} сек) в 2 прохода...")
