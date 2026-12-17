@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime
 import requests
 import yt_dlp
 from curl_cffi import requests as cffi_requests
@@ -116,7 +117,6 @@ def clean_post_text(raw_text):
 
 
 def extract_direct_video_url(attributes, raw_text):
-    # 1. Ищем прямые видео/анимации среди атрибутов поста (PostAttributePicture / PostAttributeEmbed)
     for attr in (attributes or []):
         if not attr:
             continue
@@ -141,8 +141,8 @@ def extract_direct_video_url(attributes, raw_text):
                 if val.startswith("http"):
                     return val
 
-    # 2. Резервный поиск прямых ссылок на .mp4 / .webm в тексте поста
-    m = re.search(r"(https?:)?//[^\s"'<>]+\.(?:mp4|webm)", str(raw_text or ""), re.IGNORECASE)
+    pattern = r'(https?:)?//[^\s"\'<>]+\.(?:mp4|webm)'
+    m = re.search(pattern, str(raw_text or ""), re.IGNORECASE)
     if m:
         url = m.group(0)
         return "https:" + url if url.startswith("//") else url
@@ -238,11 +238,9 @@ def fetch_best_videos_graphql(session, history):
         if post.get("nsfw") or post.get("unsafe") or post.get("banned"):
             continue
 
-        # Проверяем возраст поста (за последние 7 дней)
         created_at = post.get("createdAt")
         if created_at:
             try:
-                from datetime import datetime
                 dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
                 age_hours = (now_ts - dt.timestamp()) / 3600.0
                 if age_hours > MAX_AGE_HOURS:
@@ -331,7 +329,6 @@ def compress_video_high_quality(input_path, output_path, duration):
         os.rename(input_path, output_path)
         return
 
-    # Сильно урезаем звук (моно 32 кбит/с), чтобы весь битрейт достался картинке
     audio_bitrate = 32
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0)
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 120)
