@@ -2,7 +2,7 @@ name: Weekly JoyReactor Top 12 to Lolka
 
 on:
   schedule:
-    # Каждый понедельник в 12:00 UTC (15:00 по Москве)
+    # Каждый понедельник в 12:00 UTC (15:00 MSK)
     - cron: '0 12 * * 1'
   workflow_dispatch:
 
@@ -12,7 +12,6 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
 
     steps:
       - name: Скачивание репозитория
@@ -23,18 +22,20 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Установка FFmpeg и библиотек
+      - name: Установка FFmpeg и зависимостей
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+          pip install --upgrade pip
           pip install -r requirements.txt
+          pip install --upgrade yt-dlp
 
-      - name: Подготовка куки
+      - name: Подготовка куков
         env:
           JR_COOKIES: ${{ secrets.JR_COOKIES }}
         run: |
-          if [ -n "$JR_COOKIES" ] && [ "$JR_COOKIES" != "none" ]; then
-            printf "%s\n" "$JR_COOKIES" > cookies.txt
+          if [ -n "$JR_COOKIES" ]; then
+            printf '%s\n' "$JR_COOKIES" > cookies.txt
           fi
 
       - name: Запуск парсера и отправка видео
@@ -44,11 +45,11 @@ jobs:
 
       - name: Очистка временных файлов
         if: always()
-        run: rm -f cookies.txt *.mp4 *.webm ffmpeg2pass*
+        run: rm -f cookies.txt raw_*.mp4 final_*.mp4 *.log *.mbtree
 
-      - name: Сохранение истории отправленных постов
+      - name: Сохранение истории posted_ids.json
         run: |
           git config --local user.email "github-actions[bot]@https://github.com"
           git config --local user.name "github-actions[bot]"
           git add posted_ids.json
-          git diff --quiet && git diff --cached --quiet || (git commit -m "Обновлен список отправленных видео" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список отправленных видео" && git push)
