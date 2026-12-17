@@ -11,6 +11,7 @@ from curl_cffi import requests as cffi_requests
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
+COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 23.0     # Целевой размер сжатия видео (под лимит 25 МБ)
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
@@ -305,17 +306,19 @@ def fetch_best_youtube_posts(session, history):
 
 
 def download_youtube_video(yt_id, output_path):
-    """Скачивает видео через android_vr / ios / web без куков (обход PO Token на GitHub)."""
+    """Скачивает видео через ytsearch1 с куками и yt-dlp-ejs."""
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android_vr", "ios", "web"]
+                "player_client": ["tv", "mweb", "web"]
             }
         },
     }
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
+        base_opts["cookiefile"] = COOKIES_FILE
 
     search_query = f"ytsearch1:{yt_id}"
 
@@ -402,6 +405,11 @@ def main():
     print("Запуск скрипта парсера JoyReactor...", flush=True)
     session = build_session()
     history = load_history()
+
+    if os.path.exists(COOKIES_FILE):
+        print(f"Файл cookies.txt найден (размер: {os.path.getsize(COOKIES_FILE)} байт).", flush=True)
+    else:
+        print("ВНИМАНИЕ: файл cookies.txt не найден!", flush=True)
 
     print("Ищем Топ-12 лучших YouTube-видео за неделю на JoyReactor...", flush=True)
     candidates = fetch_best_youtube_posts(session, history)
