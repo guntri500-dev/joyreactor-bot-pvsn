@@ -10,9 +10,10 @@ import yt_dlp
 from curl_cffi import requests as cffi_requests
 
 HISTORY_FILE = "posted_ids.json"
+COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 23.0     # Целевой размер сжатия под лимит 25 МБ
-TOP_COUNT = 12            # Топ-12 видео за один раз
+TOP_COUNT = 12            # Топ-12 YouTube-видео за один раз
 MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
@@ -32,21 +33,24 @@ BANNED_KEYWORDS = [
     "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно"
 ]
 
-# Теги, в которых чаще всего публикуются видео со звуком / WebM / MP4
-VIDEO_SEARCH_TAGS = [
-    "видео со звуком",
+# Разделы JoyReactor с YouTube-роликами (точно как в вашем скрипте)
+YOUTUBE_SEARCH_TAGS = [
+    "youtube",
     "видео",
-    "webm",
-    "mp4",
-    "coub",
-    "юмор",
-    "приколы",
     "игры",
     "музыка",
-    "анимация",
-    "geek",
+    "трейлер",
+    "юмор",
     "кино",
-    "котэ"
+    "geek",
+    "анимация",
+    "технологии",
+    "космос",
+    "мультфильмы",
+    "видео со звуком",
+    "наука",
+    "фэндомы",
+    "аниме"
 ]
 
 
@@ -56,6 +60,11 @@ def get_base_url():
 
 def get_api_url():
     return "https:" + "/" + "/" + "api.joyreactor.cc/graphql"
+
+
+def get_yt_watch_url(video_id):
+    host = ".".join(["www", "youtube", "com"])
+    return f"https://{host}/watch?v={video_id}"
 
 
 def decode_relay_id(relay_id):
@@ -116,32 +125,31 @@ def clean_post_text(raw_text):
     return text
 
 
-def has_video_attribute(attributes, raw_text):
+def extract_youtube_video_id(attributes, raw_text):
     for attr in (attributes or []):
         if not attr:
             continue
-        typename = attr.get("__typename", "")
+        if attr.get("type") == "YOUTUBE" and attr.get("value"):
+            val = str(attr.get("value")).strip()
+            if re.match(r"^[a-zA-Z0-9_-]{11}$", val):
+                return val
+            m = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([a-zA-Z0-9_-]{11})", val)
+            if m:
+                return m.group(1)
 
-        if typename == "PostAttributePicture":
-            img = attr.get("image") or {}
-            img_type = str(img.get("type", "")).upper()
-            has_video = bool(img.get("hasVideo"))
-            if has_video or img_type in ("MP4", "WEBM", "GIF"):
-                return True
+    text_str = str(raw_text or "")
+    m_text = re.search(
+        r"(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([a-zA-Z0-9_-]{11})",
+        text_str,
+        re.IGNORECASE,
+    )
+    if m_text:
+        return m_text.group(1)
 
-        elif typename == "PostAttributeEmbed":
-            val = str(attr.get("value") or "").strip()
-            if any(ext in val.lower() for ext in (".mp4", ".webm")):
-                return True
-
-    pattern = r'(https?:)?//[^\s"\'<>]+\.(?:mp4|webm)'
-    if re.search(pattern, str(raw_text or ""), re.IGNORECASE):
-        return True
-
-    return False
+    return ""
 
 
-def fetch_best_videos_graphql(session, history):
+def fetch_best_youtube_posts(session, history):
     seen_ids = set(str(x) for x in history)
     base_url = get_base_url()
     api_url = get_api_url()
@@ -162,13 +170,6 @@ def fetch_best_videos_graphql(session, history):
       }
       attributes {
         __typename
-        ... on PostAttributePicture {
-          image {
-            id
-            type
-            hasVideo
-          }
-        }
         ... on PostAttributeEmbed {
           type
           value
@@ -177,7 +178,7 @@ def fetch_best_videos_graphql(session, history):
     """
 
     tag_blocks = []
-    for idx, tag_name in enumerate(VIDEO_SEARCH_TAGS):
+    for idx, tag_name in enumerate(YOUTUBE_SEARCH_TAGS):
         tag_blocks.append(f"""
         t{idx}: tag(name: "{tag_name}") {{
           bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
@@ -220,6 +221,7 @@ def fetch_best_videos_graphql(session, history):
     print(f"Всего уникальных постов получено из GraphQL: {len(unique_posts)}")
 
     candidates = []
+    seen_yt_ids = set()
     now_ts = time.time()
 
     for post_id, post in unique_posts.items():
@@ -239,7 +241,8 @@ def fetch_best_videos_graphql(session, history):
             except Exception:
                 pass
 
-        if not has_video_attribute(post.get("attributes"), post.get("text")):
+        yt_id = extract_youtube_video_id(post.get("attributes"), post.get("text"))
+        if not yt_id or yt_id in seen_yt_ids:
             continue
 
         raw_tags = [
@@ -254,12 +257,15 @@ def fetch_best_videos_graphql(session, history):
             print(f"Пост {post_id} отсеян фильтром тегов/слов.")
             continue
 
-        title = header or clean_text[:110] or ", ".join(raw_tags[:4]) or f"Видео с JoyReactor #{post_id}"
+        seen_yt_ids.add(yt_id)
+        title = header or clean_text[:110] or ", ".join(raw_tags[:4]) or f"YouTube видео #{post_id}"
         rating = float(post.get("rating") or 0.0)
 
         candidates.append({
             "id": post_id,
-            "url": f"{base_url}/post/{post_id}",
+            "yt_id": yt_id,
+            "yt_url": get_yt_watch_url(yt_id),
+            "jr_url": f"{base_url}/post/{post_id}",
             "rating": rating,
             "title": title,
         })
@@ -268,62 +274,36 @@ def fetch_best_videos_graphql(session, history):
     return candidates
 
 
-def resolve_real_video_urls_from_post_page(session, post_url):
-    """Открывает HTML самого поста через curl_cffi и вытаскивает реальные ссылки на mp4/webm."""
-    found_urls = []
-    try:
-        r = session.get(post_url, timeout=30)
-        if r.status_code != 200:
-            print(f"Страница поста {post_url} вернула HTTP {r.status_code}")
-            return []
+def download_youtube_video(yt_url, output_path):
+    """Проверяет длительность (до 10 минут) и скачивает ролик с YouTube."""
+    base_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    if os.path.exists(COOKIES_FILE):
+        base_opts["cookiefile"] = COOKIES_FILE
 
-        html = r.text
-        matches = re.findall(r'(?:https?:)?//[^\s"\'<>\\]+\.(?:mp4|webm)', html, re.IGNORECASE)
-        for raw_u in matches:
-            u = "https:" + raw_u if raw_u.startswith("//") else raw_u
-            if u not in found_urls:
-                found_urls.append(u)
+    # 1. Сначала узнаем длительность и реальное название ролика без скачивания
+    with yt_dlp.YoutubeDL(base_opts) as ydl:
+        info = ydl.extract_info(yt_url, download=False)
+        duration = float(info.get("duration") or 0)
+        yt_title = str(info.get("title") or "").strip()
 
-        # Предпочитаем сначала mp4, затем webm
-        found_urls.sort(key=lambda u: 0 if ".mp4" in u.lower() else 1)
-    except Exception as e:
-        print(f"Ошибка при загрузке страницы поста {post_url}: {e}")
+        if duration <= 0 or duration > MAX_DURATION:
+            return False, duration, yt_title
 
-    return found_urls
+    # 2. Скачиваем видео в оптимальном качестве (до 720p, чтобы быстрее качалось и сжималось)
+    dl_opts = {
+        **base_opts,
+        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": output_path,
+    }
+    with yt_dlp.YoutubeDL(dl_opts) as ydl:
+        ydl.download([yt_url])
 
-
-def get_duration(file_path):
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    try:
-        return float(res.stdout.strip())
-    except ValueError:
-        return 0.0
-
-
-def download_video_from_post(session, post_url, output_path):
-    video_urls = resolve_real_video_urls_from_post_page(session, post_url)
-    if not video_urls:
-        return False
-
-    for v_url in video_urls:
-        try:
-            r = session.get(
-                v_url,
-                headers={"Referer": post_url},
-                timeout=120
-            )
-            if r.status_code == 200 and len(r.content) > 15000:
-                with open(output_path, "wb") as f:
-                    f.write(r.content)
-                return True
-        except Exception:
-            pass
-
-    return False
+    return os.path.exists(output_path), duration, yt_title
 
 
 def compress_video_high_quality(input_path, output_path, duration):
@@ -332,6 +312,7 @@ def compress_video_high_quality(input_path, output_path, duration):
         os.rename(input_path, output_path)
         return
 
+    # Сильно урезаем звук (моно 32 кбит/с), отдавая максимум битрейта картинке
     audio_bitrate = 32
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0)
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 120)
@@ -370,9 +351,9 @@ def main():
     session = build_session()
     history = load_history()
 
-    print("Запрашиваем Топ-12 видео за неделю через GraphQL API JoyReactor...")
-    candidates = fetch_best_videos_graphql(session, history)
-    print(f"Найдено чистых кандидатов с видео: {len(candidates)}")
+    print("Ищем Топ-12 YouTube-видео за неделю на JoyReactor...")
+    candidates = fetch_best_youtube_posts(session, history)
+    print(f"Найдено чистых YouTube-кандидатов за неделю: {len(candidates)}")
 
     sent_count = 0
     for item in candidates:
@@ -384,17 +365,14 @@ def main():
         final_file = f"final_{post_id}.mp4"
 
         try:
-            print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.1f})...")
-            if not download_video_from_post(session, item["url"], raw_file):
-                print(f"Пост {post_id} пропущен: не удалось извлечь/скачать видеофайл.")
+            print(f"[{sent_count + 1}/{TOP_COUNT}] Проверяем YouTube-пост {post_id} (рейтинг +{item['rating']:.0f}): {item['yt_url']}")
+            ok, duration, yt_title = download_youtube_video(item["yt_url"], raw_file)
+
+            if not ok:
+                print(f"Пост {post_id} пропущен (длительность {duration:.0f} сек > {MAX_DURATION} сек или видео недоступно).")
                 continue
 
-            duration = get_duration(raw_file)
-            if duration <= 0.5 or duration > MAX_DURATION:
-                print(f"Пост {post_id} пропущен: длительность {duration:.1f} сек (лимит {MAX_DURATION} сек).")
-                continue
-
-            print(f"Сжимаем видео ({duration:.1f} сек) в 2 прохода...")
+            print(f"Сжимаем ролик ({duration:.0f} сек) в 2 прохода...")
             compress_video_high_quality(raw_file, final_file, duration)
 
             final_size = os.path.getsize(final_file) / (1024 * 1024)
@@ -402,7 +380,8 @@ def main():
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.")
                 continue
 
-            caption = f"**{item['title']}**\n⭐ Рейтинг: +{item['rating']:.0f} | {item['url']}"
+            display_title = yt_title or item["title"]
+            caption = f"**{display_title}**\n⭐ Рейтинг: +{item['rating']:.0f} | [Пост]({item['jr_url']}) | {item['yt_url']}"
             send_to_lolka(final_file, caption)
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!")
 
@@ -418,7 +397,7 @@ def main():
                 if os.path.exists(f):
                     os.remove(f)
 
-    print(f"Готово! Всего отправлено видео за запуск: {sent_count}")
+    print(f"Готово! Всего отправлено YouTube-видео за запуск: {sent_count}")
 
 
 if __name__ == "__main__":
