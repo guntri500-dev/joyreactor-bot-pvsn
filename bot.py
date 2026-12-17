@@ -287,7 +287,6 @@ def fetch_best_youtube_posts(session, history):
         item = {
             "id": post_id,
             "yt_id": yt_id,
-            "yt_url": get_yt_watch_url(yt_id),
             "jr_url": f"{base_url}/post/{post_id}",
             "rating": rating,
             "title": title,
@@ -479,12 +478,11 @@ def main():
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
                 continue
 
-            jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
-            yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
+            jr_link = f"[Пост]({item['jr_url']})"
             caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
             if item["desc"]:
                 caption_parts.append(item["desc"])
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
