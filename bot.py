@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -5,28 +6,46 @@ import subprocess
 import time
 import requests
 import yt_dlp
-from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 HISTORY_FILE = "posted_ids.json"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 23.0     # Целевой размер сжатия под лимит 25 МБ
 TOP_COUNT = 12            # Топ-12 видео за один раз
-PAGES_TO_SCAN = 10        # Сколько страниц раздела «Лучшее» просматривать
+MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
 # Черный список запрещенных слов и тегов (в нижнем регистре)
 BANNED_KEYWORDS = [
-    "nsfw", "эротика", "сиськи", "попа", "жопа", "ню", "nude", "hentai", "хентай",
-    "r34", "rule 34", "порно", "porn", "секс", "sex", "furry", "фурри", "ecchi", "этти",
-    "bdsm", "бдсм", "fetish", "фетиш", "boobs", "ass", "pussy", "dick", "penis",
+    "nsfw", "эротика", "18+", "pron", "порно", "секс", "сиськи", "попа", "жопа", "ню", "nude",
+    "хентай", "hentai", "ecchi", "этти", "rule 34", "rule34", "r34", "ахегао", "ahegao",
+    "лоли", "loli", "лоликон", "lolicon", "футанари", "futanari", "яой", "yaoi", "юри", "yuri",
+    "furry", "фурри", "bdsm", "бдсм", "fetish", "фетиш", "boobs", "ass", "pussy", "dick", "penis",
     "политота", "политика", "politics", "война", "war", "сво", "украина", "ukraine",
     "россия", "путин", "зеленский", "навальный", "выборы", "митинг", "протест",
     "муслим", "мусульманин", "мусульмане", "ислам", "muslim", "islam", "аллах", "коран",
     "религия", "церковь", "христианство", "иудаизм", "мечеть", "джихад", "теракт",
-    "жесть", "кровь", "расчлененка", "смерть", "труп", "убийство", "авария", "дтп",
-    "горе", "gore", "насилие", "драка", "избиение", "суицид", "травма", "перелом",
-    "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно"
+    "жесть", "расчлененка", "gore", "кровь", "смерть", "труп", "убийство", "авария", "дтп",
+    "насилие", "драка", "избиение", "суицид", "самоубийство", "травма", "перелом",
+    "роскомнадзор", "наркотики", "мефедрон", "закладки", "экстремизм", "терроризм",
+    "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно"
+]
+
+# Теги, в которых чаще всего публикуются видео со звуком / WebM / MP4
+VIDEO_SEARCH_TAGS = [
+    "видео со звуком",
+    "видео",
+    "webm",
+    "mp4",
+    "coub",
+    "юмор",
+    "приколы",
+    "игры",
+    "музыка",
+    "анимация",
+    "geek",
+    "кино",
+    "котэ"
 ]
 
 
@@ -34,11 +53,31 @@ def get_base_url():
     return "https:" + "/" + "/" + "joyreactor.cc"
 
 
+def get_api_url():
+    return "https:" + "/" + "/" + "api.joyreactor.cc/graphql"
+
+
+def decode_relay_id(relay_id):
+    s = str(relay_id or "").strip()
+    if s.isdigit():
+        return s
+    try:
+        padded = s + "=" * ((4 - len(s) % 4) % 4)
+        decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
+        if ":" in decoded:
+            return decoded.split(":")[-1].strip()
+    except Exception:
+        pass
+    return s
+
+
 def build_session():
     session = cffi_requests.Session(impersonate="chrome")
     session.headers.update({
+        "Accept": "application/json, text/plain, */*",
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": get_base_url() + "/",
+        "Origin": get_base_url(),
+        "Referer": get_base_url() + "/best",
     })
     return session
 
@@ -56,112 +95,187 @@ def save_history(history):
 
 
 def is_clean_post(tags, text):
-    combined = (" ".join(tags) + " " + text).lower()
+    lower_tags = [t.lower() for t in tags]
+    full_text_lower = (" ".join(tags) + " " + text).lower()
+
     for bad in BANNED_KEYWORDS:
-        if bad in combined:
+        escaped = re.escape(bad)
+        in_tags = any(tag == bad or bad in re.split(r"[\s,.-]+", tag) for tag in lower_tags)
+        word_regex = re.compile(rf"(^|[^а-яёa-z0-9]){escaped}([^а-яёa-z0-9]|$)", re.IGNORECASE)
+        if in_tags or word_regex.search(full_text_lower):
             return False
     return True
 
 
-def normalize_url(url):
-    if not url:
-        return None
-    if url.startswith("//"):
-        return "https:" + url
-    if url.startswith("/"):
-        return get_base_url() + url
-    return url
+def clean_post_text(raw_text):
+    text = str(raw_text or "")
+    text = re.sub(r"&attribute_insert_\d+&", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
-def extract_video_url(post_div):
-    for source in post_div.find_all("source"):
-        src = source.get("src", "")
-        if any(ext in src.lower() for ext in (".mp4", ".webm")):
-            return normalize_url(src)
+def extract_direct_video_url(attributes, raw_text):
+    # 1. Ищем прямые видео/анимации среди атрибутов поста (PostAttributePicture / PostAttributeEmbed)
+    for attr in (attributes or []):
+        if not attr:
+            continue
+        typename = attr.get("__typename", "")
 
-    for video in post_div.find_all("video"):
-        src = video.get("src", "")
-        if any(ext in src.lower() for ext in (".mp4", ".webm")):
-            return normalize_url(src)
+        if typename == "PostAttributePicture":
+            img = attr.get("image") or {}
+            raw_img_id = img.get("id")
+            img_type = str(img.get("type", "")).upper()
+            has_video = bool(img.get("hasVideo"))
 
-    for a in post_div.find_all("a", href=True):
-        href = a["href"]
-        if any(ext in href.lower() for ext in (".mp4", ".webm")):
-            return normalize_url(href)
+            if raw_img_id and (has_video or img_type in ("MP4", "WEBM", "GIF")):
+                num_id = decode_relay_id(raw_img_id)
+                if num_id.isdigit():
+                    return f"https://img10.joyreactor.cc/pics/post/mp4/{num_id}.mp4"
+
+        elif typename == "PostAttributeEmbed":
+            val = str(attr.get("value") or "").strip()
+            if any(ext in val.lower() for ext in (".mp4", ".webm")):
+                if val.startswith("//"):
+                    return "https:" + val
+                if val.startswith("http"):
+                    return val
+
+    # 2. Резервный поиск прямых ссылок на .mp4 / .webm в тексте поста
+    m = re.search(r"(https?:)?//[^\s"'<>]+\.(?:mp4|webm)", str(raw_text or ""), re.IGNORECASE)
+    if m:
+        url = m.group(0)
+        return "https:" + url if url.startswith("//") else url
 
     return None
 
 
-def parse_best_posts(session, history):
-    candidates = []
-    seen_ids = set(history)
+def fetch_best_videos_graphql(session, history):
+    seen_ids = set(str(x) for x in history)
     base_url = get_base_url()
+    api_url = get_api_url()
 
-    resp = session.get(base_url + "/best", timeout=30)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+    post_fields = """
+      id
+      header
+      text
+      rating
+      createdAt
+      nsfw
+      unsafe
+      banned
+      postTags {
+        tag {
+          name
+        }
+      }
+      attributes {
+        __typename
+        ... on PostAttributePicture {
+          image {
+            id
+            type
+            hasVideo
+          }
+        }
+        ... on PostAttributeEmbed {
+          type
+          value
+        }
+      }
+    """
 
-    current_page = None
-    next_link = soup.select_one("a.next, div.pagination a")
-    if next_link and next_link.get("href"):
-        m = re.search(r"/best/(\d+)", next_link["href"])
-        if m:
-            current_page = int(m.group(1)) + 1
+    tag_blocks = []
+    for idx, tag_name in enumerate(VIDEO_SEARCH_TAGS):
+        tag_blocks.append(f"""
+        t{idx}: tag(name: "{tag_name}") {{
+          bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
+          goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
+        }}
+        """)
 
-    for step in range(PAGES_TO_SCAN):
-        if step > 0:
-            if current_page and (current_page - step) > 0:
-                url = f"{base_url}/best/{current_page - step}"
-                r = session.get(url, timeout=30)
-                if r.status_code != 200:
-                    break
-                soup = BeautifulSoup(r.text, "html.parser")
-            else:
-                break
+    query = f"""
+    query {{
+      mainTag: tag(name: null) {{
+        bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
+        goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
+      }}
+      {"".join(tag_blocks)}
+    }}
+    """
 
-        posts = soup.select("div.postContainer")
-        if not posts:
-            break
+    resp = session.post(api_url, json={"query": query}, timeout=45)
+    if resp.status_code != 200:
+        print(f"Ошибка GraphQL API: HTTP {resp.status_code} {resp.text[:300]}")
+        return []
 
-        for post in posts:
-            raw_id = post.get("id", "")
-            post_id = raw_id.replace("postContainer", "").strip()
-            if not post_id or post_id in seen_ids:
-                continue
+    data = resp.json()
+    if "errors" in data:
+        print(f"Ошибки в ответе GraphQL: {data['errors']}")
 
-            video_url = extract_video_url(post)
-            if not video_url:
-                continue
+    unique_posts = {}
+    root_data = data.get("data") or {}
+    for tag_obj in root_data.values():
+        if not tag_obj:
+            continue
+        for pager_key in ("bestPager", "goodPager"):
+            pager = tag_obj.get(pager_key) or {}
+            for p in (pager.get("posts") or []):
+                if p and p.get("id"):
+                    pid = decode_relay_id(p["id"])
+                    if pid not in unique_posts:
+                        unique_posts[pid] = p
 
-            tags = [t.get_text(strip=True) for t in post.select("h2.taglist a, div.taglist a")]
-            content_el = post.select_one("div.post_content")
-            post_text = content_el.get_text(" ", strip=True) if content_el else ""
+    print(f"Всего уникальных постов получено из GraphQL: {len(unique_posts)}")
 
-            if not is_clean_post(tags, post_text):
-                print(f"Пост {post_id} отсеян фильтром тегов/слов.")
-                continue
+    candidates = []
+    now_ts = time.time()
 
-            rating = 0.0
-            rating_el = post.select_one("span.post_rating")
-            if rating_el:
-                nums = re.findall(r"[-+]?\d*\.\d+|\d+", rating_el.get_text())
-                if nums:
-                    rating = float(nums[0])
+    for post_id, post in unique_posts.items():
+        if post_id in seen_ids:
+            continue
 
-            title = post_text[:120].strip() if post_text else ", ".join(tags[:4])
-            if not title:
-                title = f"Видео с JoyReactor #{post_id}"
+        if post.get("nsfw") or post.get("unsafe") or post.get("banned"):
+            continue
 
-            seen_ids.add(post_id)
-            candidates.append({
-                "id": post_id,
-                "url": f"{base_url}/post/{post_id}",
-                "video_url": video_url,
-                "rating": rating,
-                "title": title,
-            })
+        # Проверяем возраст поста (за последние 7 дней)
+        created_at = post.get("createdAt")
+        if created_at:
+            try:
+                from datetime import datetime
+                dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                age_hours = (now_ts - dt.timestamp()) / 3600.0
+                if age_hours > MAX_AGE_HOURS:
+                    continue
+            except Exception:
+                pass
 
-        time.sleep(1.5)
+        video_url = extract_direct_video_url(post.get("attributes"), post.get("text"))
+        if not video_url:
+            continue
+
+        raw_tags = [
+            pt["tag"]["name"].strip()
+            for pt in (post.get("postTags") or [])
+            if pt and pt.get("tag") and pt["tag"].get("name")
+        ]
+        clean_text = clean_post_text(post.get("text"))
+        header = clean_post_text(post.get("header"))
+
+        if not is_clean_post(raw_tags, header + " " + clean_text):
+            print(f"Пост {post_id} отсеян фильтром тегов/слов.")
+            continue
+
+        title = header or clean_text[:110] or ", ".join(raw_tags[:4]) or f"Видео с JoyReactor #{post_id}"
+        rating = float(post.get("rating") or 0.0)
+
+        candidates.append({
+            "id": post_id,
+            "url": f"{base_url}/post/{post_id}",
+            "video_url": video_url,
+            "rating": rating,
+            "title": title,
+        })
 
     candidates.sort(key=lambda x: x["rating"], reverse=True)
     return candidates
@@ -180,26 +294,35 @@ def get_duration(file_path):
 
 
 def download_video(session, video_url, output_path):
-    try:
-        r = session.get(video_url, timeout=120)
-        if r.status_code == 200 and len(r.content) > 10000:
-            with open(output_path, "wb") as f:
-                f.write(r.content)
-            return
-    except Exception as e:
-        print(f"Прямое скачивание через curl_cffi не сработало ({e}), пробуем yt-dlp...")
+    urls_to_try = [video_url]
+    if "/mp4/" in video_url and video_url.endswith(".mp4"):
+        urls_to_try.append(video_url.replace("/mp4/", "/webm/").replace(".mp4", ".webm"))
 
-    ydl_opts = {
-        "outtmpl": output_path,
-        "quiet": True,
-        "no_warnings": True,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Referer": get_base_url() + "/",
-        },
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([video_url])
+    for url in urls_to_try:
+        try:
+            r = session.get(url, timeout=120)
+            if r.status_code == 200 and len(r.content) > 15000:
+                with open(output_path, "wb") as f:
+                    f.write(r.content)
+                return True
+        except Exception:
+            pass
+
+    try:
+        ydl_opts = {
+            "outtmpl": output_path,
+            "quiet": True,
+            "no_warnings": True,
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Referer": get_base_url() + "/",
+            },
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([video_url])
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 15000
+    except Exception:
+        return False
 
 
 def compress_video_high_quality(input_path, output_path, duration):
@@ -208,6 +331,7 @@ def compress_video_high_quality(input_path, output_path, duration):
         os.rename(input_path, output_path)
         return
 
+    # Сильно урезаем звук (моно 32 кбит/с), чтобы весь битрейт достался картинке
     audio_bitrate = 32
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0)
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 120)
@@ -246,8 +370,8 @@ def main():
     session = build_session()
     history = load_history()
 
-    print("Сканируем раздел Лучшее на JoyReactor...")
-    candidates = parse_best_posts(session, history)
+    print("Запрашиваем Топ-12 видео за неделю через GraphQL API JoyReactor...")
+    candidates = fetch_best_videos_graphql(session, history)
     print(f"Найдено чистых кандидатов с видео: {len(candidates)}")
 
     sent_count = 0
@@ -260,14 +384,13 @@ def main():
         final_file = f"final_{post_id}.mp4"
 
         try:
-            print(f"[{sent_count + 1}/{TOP_COUNT}] Скачиваем пост {post_id} (рейтинг +{item['rating']})...")
-            download_video(session, item["video_url"], raw_file)
-
-            if not os.path.exists(raw_file):
+            print(f"[{sent_count + 1}/{TOP_COUNT}] Скачиваем пост {post_id} (рейтинг +{item['rating']:.1f})...")
+            if not download_video(session, item["video_url"], raw_file):
+                print(f"Пост {post_id} пропущен: не удалось скачать видеофайл (возможно, это статичная картинка).")
                 continue
 
             duration = get_duration(raw_file)
-            if duration <= 0 or duration > MAX_DURATION:
+            if duration <= 0.5 or duration > MAX_DURATION:
                 print(f"Пост {post_id} пропущен: длительность {duration:.1f} сек (лимит {MAX_DURATION} сек).")
                 continue
 
@@ -279,7 +402,7 @@ def main():
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.")
                 continue
 
-            caption = f"**{item['title']}**\nРейтинг: +{item['rating']} | {item['url']}"
+            caption = f"**{item['title']}**\n⭐ Рейтинг: +{item['rating']:.0f} | {item['url']}"
             send_to_lolka(final_file, caption)
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!")
 
