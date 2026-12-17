@@ -8,6 +8,7 @@ from datetime import datetime
 import requests
 import yt_dlp
 from curl_cffi import requests as cffi_requests
+from deep_translator import GoogleTranslator
 
 # === НАСТРОЙКИ БОТА ===
 HISTORY_FILE = "posted_ids.json"
@@ -56,6 +57,16 @@ def get_yt_watch_url(video_id):
     host = ".".join(["www", "youtube", "com"])
     watch_query = "watch" + chr(63) + "v" + chr(61) + video_id
     return "https:" + "/" + "/" + host + "/" + watch_query
+
+
+def translate_to_ru(text):
+    if not text:
+        return text
+    try:
+        return GoogleTranslator(source="auto", target="ru").translate(text)
+    except Exception as e:
+        print(f"Ошибка перевода: {e}", flush=True)
+        return text
 
 
 def decode_relay_id(relay_id):
@@ -287,6 +298,7 @@ def fetch_best_youtube_posts(session, history):
         item = {
             "id": post_id,
             "yt_id": yt_id,
+            "yt_url": get_yt_watch_url(yt_id),
             "jr_url": f"{base_url}/post/{post_id}",
             "rating": rating,
             "title": title,
@@ -462,7 +474,8 @@ def main():
         try:
             print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.0f})...", flush=True)
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
-            display_title = yt_meta.get("title") or item["title"]
+            raw_title = yt_meta.get("title") or item["title"]
+            display_title = translate_to_ru(raw_title)
             channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
             ok, duration = download_youtube_video(item["yt_id"], raw_file)
@@ -478,11 +491,12 @@ def main():
                 print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
                 continue
 
-            jr_link = f"[Пост]({item['jr_url']})"
+            jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
+            yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
             caption_parts = [f"{badge} — **{display_title}**{channel_str}"]
             if item["desc"]:
-                caption_parts.append(item["desc"])
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
+                caption_parts.append(translate_to_ru(item["desc"]))
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link} | {yt_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
