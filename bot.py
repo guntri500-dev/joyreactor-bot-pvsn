@@ -1,13 +1,12 @@
 def download_youtube_video(yt_id, output_path):
-    """Скачивает видео через ytsearch1 с обходом ограничения форматов на серверах GitHub."""
+    """Скачивает видео через ytsearch1 с поддержкой куков на серверах GitHub."""
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        # Ключевой фикс для куков на GitHub Actions: эмулируем мобильный/веб клиент
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "mweb", "web"]
+                "player_client": ["tv", "mweb", "web"]
             }
         },
     }
@@ -26,7 +25,6 @@ def download_youtube_video(yt_id, output_path):
             if duration <= 0 or duration > MAX_DURATION:
                 return False, duration
 
-        # Берем любой доступный видеопоток до 720p + аудио, а ffmpeg сам соберет mp4
         base_name = os.path.splitext(output_path)[0]
         dl_opts = {
             **base_opts,
