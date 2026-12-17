@@ -148,8 +148,12 @@ def translate_to_russian(text):
     if not clean or has_cyrillic(clean):
         return clean
     try:
-        translated = GoogleTranslator(source="auto", target="ru").translate(clean)
-        return translated.strip() if translated else clean
+        # Указываем source="en", чтобы Google не путался из-за брендов/имён собственных
+        translated = GoogleTranslator(source="en", target="ru").translate(clean)
+        if translated and translated.strip() != clean:
+            return translated.strip()
+        translated_auto = GoogleTranslator(source="auto", target="ru").translate(clean)
+        return translated_auto.strip() if translated_auto else clean
     except Exception as e:
         print(f"Ошибка перевода: {e}", flush=True)
         return clean
@@ -427,70 +431,130 @@ def download_youtube_video(yt_id, output_path):
     return False, 0.0
 
 
-def attach_thumbnail_to_mp4(video_path, thumb_path, output_path):
+def get_video_stream_props(video_path):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate",
+        "-of", "json",
+        video_path
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(res.stdout or "{}")
+    streams = data.get("streams") or []
+    if not streams:
+        return 1280, 720, "30/1"
+    st = streams[0]
+    w = int(st.get("width") or 1280)
+    h = int(st.get("height") or 720)
+    fps = str(st.get("r_frame_rate") or "30/1")
+    if fps == "0/0":
+        fps = "30/1"
+    return w, h, fps
+
+
+def has_audio_stream(video_path):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "json",
+        video_path
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(res.stdout or "{}")
+    return bool(data.get("streams"))
+
+
+def prepend_thumbnail_frame(video_path, thumb_path, output_path):
     if not thumb_path or not os.path.exists(thumb_path):
         if video_path != output_path:
             os.rename(video_path, output_path)
         return
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", video_path,
-        "-i", thumb_path,
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        "-map", "1:v:0",
-        "-c", "copy",
-        "-c:v:1", "mjpeg",
-        "-disposition:v:1", "attached_pic",
-        "-movflags", "+faststart",
-        output_path
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode != 0 or not os.path.exists(output_path):
-        print("Не удалось вшить обложку, оставляем видео без attached_pic.", flush=True)
-        if video_path != output_path:
-            os.rename(video_path, output_path)
+    try:
+        w, h, fps = get_video_stream_props(video_path)
+        has_audio = has_audio_stream(video_path)
+
+        # Накладываем оригинальную обложку ровно на первые 0.15 сек видеопотока (без сдвига звука)
+        vf_filter = (
+            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[thumb];"
+            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)'[outv]"
+        )
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-loop", "1", "-t", "0.2", "-i", thumb_path,
+            "-filter_complex", vf_filter,
+            "-map", "[outv]",
+        ]
+        if has_audio:
+            cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
+        else:
+            cmd.append("-an")
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "fast",
+            "-crf", "22",
+            "-movflags", "+faststart",
+            output_path
+        ])
+
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+            print("Оригинальная обложка успешно вклеена на первый кадр видеопотока!", flush=True)
+            return
+    except Exception as e:
+        print(f"Ошибка при вклейке обложки на первый кадр: {e}", flush=True)
+
+    if video_path != output_path:
+        os.rename(video_path, output_path)
 
 
 def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
-    for f in (output_path, f"temp_encoded_{os.path.basename(output_path)}"):
+    temp_with_cover = f"temp_cover_{os.path.basename(output_path)}"
+    for f in (output_path, temp_with_cover):
         if os.path.exists(f):
             os.remove(f)
 
-    temp_video = f"temp_encoded_{os.path.basename(output_path)}"
-    raw_size_mb = os.path.getsize(input_path) / (1024 * 1024)
+    # Сначала вклеиваем обложку на 0.15 сек начала видеопотока
+    prepend_thumbnail_frame(input_path, thumb_path, temp_with_cover)
 
+    raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
     if raw_size_mb <= TARGET_SIZE_MB:
-        print(f"Исходник уже весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без раздувания.", flush=True)
-        os.rename(input_path, temp_video)
-    else:
-        print(f"Исходник весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
-        audio_bitrate = 64
-        target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
-        video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
+        print(f"Файл с превью весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без пережатия.", flush=True)
+        os.rename(temp_with_cover, output_path)
+        return
 
-        scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
+    print(f"Файл весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
+    audio_bitrate = 64
+    target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
+    video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
 
-        pass1 = [
-            "ffmpeg", "-y", "-i", input_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-            "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
-        ]
-        pass2 = [
-            "ffmpeg", "-y", "-i", input_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-            "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
-            "-vf", scale_filter, "-pass", "2",
-            "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
-            "-movflags", "+faststart", temp_video
-        ]
-        subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
 
-    attach_thumbnail_to_mp4(temp_video, thumb_path, output_path)
-    if os.path.exists(temp_video):
-        os.remove(temp_video)
+    pass1 = [
+        "ffmpeg", "-y", "-i", temp_with_cover,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
+        "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
+    ]
+    pass2 = [
+        "ffmpeg", "-y", "-i", temp_with_cover,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
+        "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
+        "-vf", scale_filter, "-pass", "2",
+        "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
+        "-movflags", "+faststart", output_path
+    ]
+    subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if os.path.exists(temp_with_cover):
+        os.remove(temp_with_cover)
 
 
 def get_rank_badge(rank_index):
@@ -512,6 +576,7 @@ def send_video_to_lolka(file_path, text):
     filename = "joyreactor_top.mp4"
     payload = {
         "content": text,
+        "flags": 4,  # SUPPRESS_EMBEDS: запрещает Лолке/Discord разворачивать второй плеер по ссылкам
         "attachments": [
             {
                 "id": 0,
@@ -586,8 +651,10 @@ def main():
                 tags=item.get("tags", []),
             )
 
-            jr_link = "[Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
-            yt_link = "[YouTube]" + chr(40) + chr(60) + item["yt_url"] + chr(62) + chr(41)
+            # Пишем ссылки строго в угловых скобках <url> без markdown-скобок [текст](url),
+            # чтобы Лолка не парсила их как отдельный эмбед-плеер
+            jr_link = "Пост: " + chr(60) + item["jr_url"] + chr(62)
+            yt_link = "YouTube: " + chr(60) + item["yt_url"] + chr(62)
             caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
@@ -604,7 +671,7 @@ def main():
         except Exception as e:
             print(f"Ошибка при обработке поста {post_id}: {e}", flush=True)
         finally:
-            for f in (raw_file, final_file, thumb_file, f"temp_encoded_{final_file}", "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
+            for f in (raw_file, final_file, thumb_file, f"temp_cover_{final_file}", "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
                 if os.path.exists(f):
                     os.remove(f)
 
