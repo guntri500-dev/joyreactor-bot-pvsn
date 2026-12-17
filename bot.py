@@ -1,4 +1,3 @@
-import http.cookiejar
 import json
 import os
 import re
@@ -7,9 +6,9 @@ import time
 import requests
 import yt_dlp
 from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi_requests
 
 HISTORY_FILE = "posted_ids.json"
-COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 23.0     # Целевой размер сжатия под лимит 25 МБ
 TOP_COUNT = 12            # Топ-12 видео за один раз
@@ -36,20 +35,11 @@ def get_base_url():
 
 
 def build_session():
-    session = requests.Session()
+    session = cffi_requests.Session(impersonate="chrome")
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": get_base_url() + "/",
     })
-    if os.path.exists(COOKIES_FILE):
-        try:
-            cj = http.cookiejar.MozillaCookieJar(COOKIES_FILE)
-            cj.load(ignore_discard=True, ignore_expires=True)
-            session.cookies.update(cj)
-            print("Куки успешно загружены из cookies.txt")
-        except Exception as e:
-            print(f"Не удалось прочитать cookies.txt: {e}")
     return session
 
 
@@ -189,7 +179,16 @@ def get_duration(file_path):
         return 0.0
 
 
-def download_video(video_url, output_path):
+def download_video(session, video_url, output_path):
+    try:
+        r = session.get(video_url, timeout=120)
+        if r.status_code == 200 and len(r.content) > 10000:
+            with open(output_path, "wb") as f:
+                f.write(r.content)
+            return
+    except Exception as e:
+        print(f"Прямое скачивание через curl_cffi не сработало ({e}), пробуем yt-dlp...")
+
     ydl_opts = {
         "outtmpl": output_path,
         "quiet": True,
@@ -199,9 +198,6 @@ def download_video(video_url, output_path):
             "Referer": get_base_url() + "/",
         },
     }
-    if os.path.exists(COOKIES_FILE):
-        ydl_opts["cookiefile"] = COOKIES_FILE
-
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([video_url])
 
@@ -265,7 +261,7 @@ def main():
 
         try:
             print(f"[{sent_count + 1}/{TOP_COUNT}] Скачиваем пост {post_id} (рейтинг +{item['rating']})...")
-            download_video(item["video_url"], raw_file)
+            download_video(session, item["video_url"], raw_file)
 
             if not os.path.exists(raw_file):
                 continue
