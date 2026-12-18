@@ -15,9 +15,10 @@ COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
 TARGET_SIZE_MB = 20.0     # Целевой размер видео (безопасный запас под лимит 25 МБ)
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
-MIN_RATING = 35           # Основной порог рейтинга поста
-FALLBACK_RATING = 10      # Запасной порог рейтинга (если хороших постов мало)
+MIN_RATING = 25           # Основной порог рейтинга поста
+FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
 MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
+MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
 BANNED_KEYWORDS = [
@@ -38,7 +39,10 @@ BANNED_KEYWORDS = [
 YOUTUBE_SEARCH_TAGS = [
     "youtube", "видео", "игры", "музыка", "трейлер", "юмор", "кино",
     "geek", "анимация", "технологии", "космос", "мультфильмы",
-    "видео со звуком", "наука", "фэндомы", "аниме"
+    "видео со звуком", "наука", "фэндомы", "аниме",
+    "приколы", "мемы", "котики", "животные", "shorts", "short",
+    "смешное видео", "клип", "кавер", "cover", "обзор", "интересное",
+    "арт", "разное", "песочница"
 ]
 
 
@@ -131,6 +135,25 @@ def clean_joyreactor_noise(raw_text):
     return cleaned if len(cleaned) >= 12 else ""
 
 
+def clean_youtube_description(raw_desc):
+    if not raw_desc:
+        return ""
+    lines = []
+    for line in str(raw_desc).splitlines():
+        line = re.sub(r"https?://\S+", "", line).strip()
+        line = re.sub(r"#\S+", "", line).strip()
+        if len(line) < 15:
+            continue
+        if re.search(r"(subscribe|подпис|patreon|boosty|discord|telegram|vk\.com|merch|мерч|реклама|sponsor)", line, re.IGNORECASE):
+            continue
+        lines.append(line)
+        if len(" ".join(lines)) >= 220:
+            break
+    joined = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    first_sentence = re.split(r"(?<=[.!?])\s+", joined)[0] if joined else ""
+    return first_sentence if len(first_sentence) >= 12 else joined[:200]
+
+
 def truncate_text(text, max_len):
     s = str(text or "").strip()
     if len(s) <= max_len:
@@ -138,13 +161,30 @@ def truncate_text(text, max_len):
     return re.sub(r"\s+\S*$", "", s[:max_len]) + "..."
 
 
+def fit_text_limit(text, max_len=MAX_DESC_LENGTH):
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[: max_len - 3].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut + "...")[:max_len]
+
+
 def has_cyrillic(text):
     return bool(re.search(r"[а-яА-ЯёЁ]", str(text or "")))
 
 
+def is_mostly_russian(text):
+    s = str(text or "")
+    cyr = len(re.findall(r"[а-яА-ЯёЁ]", s))
+    lat = len(re.findall(r"[a-zA-Z]", s))
+    return cyr > 0 and cyr >= lat
+
+
 def translate_to_russian(text):
     clean = str(text or "").strip()
-    if not clean or has_cyrillic(clean):
+    if not clean or is_mostly_russian(clean):
         return clean
 
     try:
@@ -155,7 +195,7 @@ def translate_to_russian(text):
             "sl": "auto",
             "tl": "ru",
             "dt": "t",
-            "q": clean,
+            "q": clean[:400],
         }
         resp = requests.get(url, params=params, timeout=10)
         if resp.status_code == 200:
@@ -170,30 +210,41 @@ def translate_to_russian(text):
     return clean
 
 
-def build_russian_summary(yt_title, ru_title, jr_desc, channel, tags):
-    if jr_desc:
-        return translate_to_russian(jr_desc)
-
+def build_russian_summary(yt_title, ru_title, jr_desc, yt_desc, channel, tags):
     clean_tags = [
         t for t in (tags or [])
         if t.lower() not in ("youtube", "видео", "видео со звуком", "и с субтитрами", "гифки")
     ]
-    topic_str = ", ".join(clean_tags[:3]).lower()
+    topic_str = ", ".join(clean_tags[:2]).lower()
 
-    if ru_title and ru_title != yt_title:
+    if jr_desc:
+        ru_jr = translate_to_russian(jr_desc)
+        if has_cyrillic(ru_jr):
+            return fit_text_limit(ru_jr, MAX_DESC_LENGTH)
+
+    if yt_desc:
+        ru_yt_desc = translate_to_russian(yt_desc)
+        if has_cyrillic(ru_yt_desc):
+            return fit_text_limit(ru_yt_desc, MAX_DESC_LENGTH)
+
+    if ru_title and has_cyrillic(ru_title):
         if channel and topic_str:
-            return f"Ролик с канала {channel} ({topic_str}): «{ru_title}»."
-        if channel:
-            return f"Видео с канала {channel}: «{ru_title}»."
-        return f"Подборка недели: «{ru_title}»."
+            candidate = f"Ролик канала {channel} ({topic_str}): «{ru_title}»."
+        elif channel:
+            candidate = f"Видео с канала {channel}: «{ru_title}»."
+        elif topic_str:
+            candidate = f"Подборка ({topic_str}): «{ru_title}»."
+        else:
+            candidate = f"Популярный ролик недели: «{ru_title}»."
+        return fit_text_limit(candidate, MAX_DESC_LENGTH)
 
     if channel and topic_str:
-        return f"Популярное видео с канала {channel} по теме: {topic_str}."
+        return fit_text_limit(f"Популярное видео с канала {channel} по теме: {topic_str}.", MAX_DESC_LENGTH)
     if topic_str:
-        return f"Популярный ролик недели в категориях: {topic_str}."
+        return fit_text_limit(f"Популярный ролик недели в категории: {topic_str}.", MAX_DESC_LENGTH)
     if channel:
-        return f"Свежее популярное видео с канала {channel}."
-    return "Один из самых залайканных роликов недели на JoyReactor."
+        return fit_text_limit(f"Свежее популярное видео с канала {channel}.", MAX_DESC_LENGTH)
+    return fit_text_limit("Один из лучших роликов недели на JoyReactor.", MAX_DESC_LENGTH)
 
 
 def extract_youtube_video_id(attributes, raw_text):
@@ -401,9 +452,10 @@ def _try_download_mode(yt_id, output_path, use_cookies):
         entries = info.get("entries") or [info]
         entry = entries[0] if entries else {}
         duration = float(entry.get("duration") or 0)
+        yt_desc = clean_youtube_description(entry.get("description") or "")
 
         if duration <= 0 or duration > MAX_DURATION:
-            return False, duration
+            return False, duration, yt_desc
 
     dl_opts = {
         **info_opts,
@@ -418,9 +470,9 @@ def _try_download_mode(yt_id, output_path, use_cookies):
     if os.path.exists(expected_mp4) and os.path.getsize(expected_mp4) > 20000:
         if expected_mp4 != output_path:
             os.rename(expected_mp4, output_path)
-        return True, duration
+        return True, duration, yt_desc
 
-    return False, 0.0
+    return False, 0.0, yt_desc
 
 
 def download_youtube_video(yt_id, output_path):
@@ -431,15 +483,15 @@ def download_youtube_video(yt_id, output_path):
 
     for label, use_cookies in modes:
         try:
-            ok, duration = _try_download_mode(yt_id, output_path, use_cookies)
+            ok, duration, yt_desc = _try_download_mode(yt_id, output_path, use_cookies)
             if ok:
-                return True, duration
+                return True, duration, yt_desc
             if duration > MAX_DURATION:
-                return False, duration
+                return False, duration, yt_desc
         except Exception as e:
             print(f"Попытка ({label}) для {yt_id} не удалась: {e}", flush=True)
 
-    return False, 0.0
+    return False, 0.0, ""
 
 
 def get_video_stream_props(video_path):
@@ -616,7 +668,7 @@ def main():
     else:
         print("ВНИМАНИЕ: файл cookies.txt не найден!", flush=True)
 
-    print("Ищем Топ-12 лучших YouTube-видео за неделю на JoyReactor...", flush=True)
+    print("Ищем Топ-12 лучших YouTube-видео за 7 дней на JoyReactor...", flush=True)
     candidates = fetch_best_youtube_posts(session, history)
     print(f"Найдено подходящих постов: {len(candidates)}", flush=True)
 
@@ -638,7 +690,7 @@ def main():
             ru_title = translate_to_russian(raw_title)
             channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
-            ok, duration = download_youtube_video(item["yt_id"], raw_file)
+            ok, duration, yt_desc = download_youtube_video(item["yt_id"], raw_file)
 
             if not ok:
                 print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube не отдал видео).", flush=True)
@@ -656,6 +708,7 @@ def main():
                 yt_title=raw_title,
                 ru_title=ru_title,
                 jr_desc=item["desc"],
+                yt_desc=yt_desc,
                 channel=yt_meta.get("channel", ""),
                 tags=item.get("tags", []),
             )
