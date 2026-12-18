@@ -19,7 +19,6 @@ MIN_RATING = 35           # Основной порог рейтинга пос�
 FALLBACK_RATING = 10      # Запасной порог рейтинга (если хороших постов мало)
 MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
-WEBHOOK_URL_2 = os.environ.get("LOLKA_WEBHOOK_URL_2")
 
 BANNED_KEYWORDS = [
     "nsfw", "эротика", "18+", "pron", "порно", "секс", "сиськи", "попа", "жопа", "ню", "nude",
@@ -579,7 +578,10 @@ def get_rank_badge(rank_index):
     return f"🎬 #{rank_index + 1}"
 
 
-def send_single_webhook(webhook_url, file_path, text, label="вебхук 1"):
+def send_video_to_lolka(file_path, text):
+    if not WEBHOOK_URL:
+        raise ValueError("Секрет LOLKA_WEBHOOK_URL не задан!")
+
     filename = "joyreactor_top.mp4"
     payload = {
         "content": text,
@@ -596,27 +598,12 @@ def send_single_webhook(webhook_url, file_path, text, label="вебхук 1"):
             "files[0]": (filename, f, "video/mp4")
         }
         resp = requests.post(
-            webhook_url,
+            WEBHOOK_URL,
             data={"payload_json": json.dumps(payload, ensure_ascii=False)},
             files=files,
             timeout=180
         )
     resp.raise_for_status()
-    print(f"Успешно отправлено в {label}!", flush=True)
-
-
-def send_video_to_all_webhooks(file_path, text):
-    webhooks = []
-    if WEBHOOK_URL and WEBHOOK_URL.strip():
-        webhooks.append(("вебхук 1", WEBHOOK_URL.strip()))
-    if WEBHOOK_URL_2 and WEBHOOK_URL_2.strip():
-        webhooks.append(("вебхук 2", WEBHOOK_URL_2.strip()))
-
-    if not webhooks:
-        raise ValueError("Ни один секрет вебхука (LOLKA_WEBHOOK_URL) не задан!")
-
-    for label, url in webhooks:
-        send_single_webhook(url, file_path, text, label=label)
 
 
 def main():
@@ -679,8 +666,8 @@ def main():
                 caption_parts.append(ru_desc)
             caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
 
-            send_video_to_all_webhooks(final_file, "\n".join(caption_parts))
-            print(f"Пост {post_id} обработан ({final_size:.2f} МБ)!", flush=True)
+            send_video_to_lolka(final_file, "\n".join(caption_parts))
+            print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
 
             history.append(post_id)
             save_history(history)
